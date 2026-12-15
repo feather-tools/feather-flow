@@ -98,7 +98,7 @@ def test_missing_config_file_shows_friendly_error(project, cli):
 def test_validate_prints_details_on_source_failure(project, cli, monkeypatch):
     """When source.check() fails, the real exception must be surfaced as 'Details: ...'.
 
-    Regression for siraj-samsudeen/feather-flow#2: the CLI used to print only
+    Regression for feather-tools/feather-flow#2: the CLI used to print only
     'Source connection failed.' and swallow the real error, making remote DB
     misconfig (TLS, creds, driver) impossible to diagnose without code changes.
     """

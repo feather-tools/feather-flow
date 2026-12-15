@@ -57,9 +57,9 @@ dependencies = [
 feather-cdc-postgres = "feather_cdc_postgres.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/siraj-samsudeen/feather-flow"
-Repository = "https://github.com/siraj-samsudeen/feather-flow"
-Issues = "https://github.com/siraj-samsudeen/feather-flow/issues"
+Homepage = "https://github.com/feather-tools/feather-flow"
+Repository = "https://github.com/feather-tools/feather-flow"
+Issues = "https://github.com/feather-tools/feather-flow/issues"
 
 [tool.uv.sources]
 feather-control-plane = { workspace = true }

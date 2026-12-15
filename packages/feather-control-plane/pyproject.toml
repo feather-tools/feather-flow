@@ -43,9 +43,9 @@ dependencies = [
 postgres = ["psycopg[binary]>=3.1"]
 
 [project.urls]
-Homepage = "https://github.com/siraj-samsudeen/feather-flow"
-Repository = "https://github.com/siraj-samsudeen/feather-flow"
-Issues = "https://github.com/siraj-samsudeen/feather-flow/issues"
+Homepage = "https://github.com/feather-tools/feather-flow"
+Repository = "https://github.com/feather-tools/feather-flow"
+Issues = "https://github.com/feather-tools/feather-flow/issues"
 
 [build-system]
 requires = ["hatchling"]

@@ -176,7 +176,7 @@ class TestEnvVarEdgeCases:
         assert result.defaults.batch_size == 50000
 
     def test_dotenv_auto_loaded_from_config_dir(self, tmp_path: Path, monkeypatch):
-        """Regression for siraj-samsudeen/feather-flow#1."""
+        """Regression for feather-tools/feather-flow#1."""
         from feather_flow.config import load_config
 
         monkeypatch.delenv("FEATHER_TEST_DOTENV_VAR", raising=False)

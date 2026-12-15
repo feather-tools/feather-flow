@@ -72,7 +72,7 @@ as defined by the skill. The autopilot starts ONLY after the spec is approved.
 
 ### Issue tracker
 
-Issues live as GitHub issues in `siraj-samsudeen/feather-flow`, managed with the `gh` CLI. See `docs/agents/issue-tracker.md`.
+Issues live as GitHub issues in `feather-tools/feather-flow`, managed with the `gh` CLI. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

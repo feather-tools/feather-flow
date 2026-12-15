@@ -3,7 +3,7 @@
 **Version:** 1.0
 **Date:** 2026-08-17
 **Status:** Accepted — binding on the source register, the control-plane schema, and every externally-namespaced asset name
-**Issue:** [siraj-samsudeen/feather-flow#77](https://github.com/siraj-samsudeen/feather-flow/issues/77) — carries the full walkthrough, the n=3 evidence, and the options weighed
+**Issue:** [feather-tools/feather-flow#77](https://github.com/feather-tools/feather-flow/issues/77) — carries the full walkthrough, the n=3 evidence, and the options weighed
 
 | Version | Changes |
 |---|---|

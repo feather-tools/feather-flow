@@ -400,7 +400,7 @@ def test_registry_creates_sqlserver_source() -> None:
 
 
 def test_sqlserver_connection_string_builder_trusts_self_signed_cert(tmp_path) -> None:
-    """Regression for siraj-samsudeen/feather-flow#3.
+    """Regression for feather-tools/feather-flow#3.
 
     Driver 18 enforces strict TLS validation by default, so connecting to a
     SQL Server with a self-signed cert fails with "certificate verify failed".
