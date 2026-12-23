@@ -231,6 +231,137 @@ def test_a_keyed_baseline_writes_the_cdc_columns_before_any_change_streams(
     con.close()
 
 
+def shape(duckdb_path, name):
+    con = duckdb.connect(duckdb_path)
+    try:
+        return {r[0]: r[1] for r in con.execute(
+            "select column_name, data_type from information_schema.columns "
+            "where table_schema = 'public' and table_name = ?", [name]).fetchall()}
+    finally:
+        con.close()
+
+
+def lose_the_slot(cfg):
+    """Drop the slot, as PostgreSQL does to one past its WAL cap: the next tick re-baselines."""
+    with psycopg.connect(cfg.source_dsn, autocommit=True) as c:
+        c.execute("select pg_drop_replication_slot(%s)", (cfg.slot,))
+
+
+@pytest.mark.parametrize("policy", ["primary_key", "append_only"])
+def test_a_table_keeps_its_shape_through_a_lost_slot(
+        fresh_db, names, duckdb_path, tmp_path, policy):
+    """The CDC's own columns are there, with the same types, before any change streams, after one
+    has, and after a re-baseline. An append_only table lost both columns until its next change."""
+    sql(fresh_db, "create table public.t (id int primary key, v text)",
+        "alter table public.t replica identity full",
+        "insert into public.t values (1, 'a')")
+    relations = [rel("public", "t", *(["id"] if policy == "primary_key" else []), policy=policy)]
+    cfg, _ = make(fresh_db, names, duckdb_path, tmp_path)
+    tick(cfg, relations)
+    first = shape(duckdb_path, "t")
+    assert {"lsn", "deleted_ts"} <= set(first)
+
+    sql(fresh_db, "insert into public.t values (2, 'b')")
+    tick(cfg, relations)
+    assert shape(duckdb_path, "t") == first
+    lose_the_slot(cfg)
+    tick(cfg, relations)
+    assert shape(duckdb_path, "t") == first
+    assert [r[:2] for r in table(duckdb_path, "public.t", "id")] == [(1, "a"), (2, "b")]
+
+
+@pytest.mark.parametrize("policy", ["primary_key", "append_only"])
+def test_an_empty_source_table_still_exists_at_the_destination(
+        fresh_db, names, duckdb_path, tmp_path, policy):
+    """A baseline of zero rows creates the table, and a table emptied before a re-baseline is
+    not dropped: a reader finds no rows, never a missing table."""
+    sql(fresh_db, "create table public.t (id int primary key, v text)",
+        "alter table public.t replica identity full")
+    relations = [rel("public", "t", *(["id"] if policy == "primary_key" else []), policy=policy)]
+    cfg, _ = make(fresh_db, names, duckdb_path, tmp_path)
+    tick(cfg, relations)
+    first = shape(duckdb_path, "t")
+    assert {"id", "v", "lsn", "deleted_ts"} <= set(first)
+    assert table(duckdb_path, "public.t") == []
+
+    sql(fresh_db, "insert into public.t values (1, 'a')")
+    tick(cfg, relations)
+    assert [r[:2] for r in table(duckdb_path, "public.t")] == [(1, "a")]
+    assert shape(duckdb_path, "t") == first
+
+    sql(fresh_db, "delete from public.t")
+    lose_the_slot(cfg)
+    tick(cfg, relations)
+    assert table(duckdb_path, "public.t") == []
+    assert shape(duckdb_path, "t") == first
+
+
+@pytest.mark.parametrize("source_name", ["deleted_ts", '"deletedTs"'])
+def test_a_source_column_named_like_a_cdc_column_stays_data(
+        fresh_db, names, duckdb_path, tmp_path, source_name):
+    """An application's own soft-delete column is its data: a filled value never removes the row,
+    at the baseline or on the stream, and its own `lsn` is not overwritten. The CDC's columns
+    take the names `cdc_deleted_ts` and `cdc_lsn` there, and a real DELETE still works."""
+    sql(fresh_db,
+        f"create table public.t (id int primary key, lsn text, {source_name} timestamptz)",
+        "alter table public.t replica identity full",
+        "insert into public.t values (1, 'mine', null), (2, 'mine', '2026-12-01'), (3, 'mine', null)")
+    relations = [rel("public", "t", "id")]
+    cfg, _ = make(fresh_db, names, duckdb_path, tmp_path)
+    tick(cfg, relations)
+
+    def rows():
+        con = duckdb.connect(duckdb_path)
+        try:
+            return con.execute("select id, lsn, deleted_ts is not null from public.t "
+                               "order by id").fetchall()
+        finally:
+            con.close()
+
+    assert rows() == [(1, "mine", False), (2, "mine", True), (3, "mine", False)]
+    first = shape(duckdb_path, "t")
+    assert {"cdc_lsn", "cdc_deleted_ts"} <= set(first)
+
+    sql(fresh_db, f"update public.t set {source_name} = '2026-12-02' where id = 1",
+        "update public.t set lsn = 'older' where id = 2",
+        "update public.t set lsn = 'newer' where id = 2",
+        "delete from public.t where id = 3")
+    tick(cfg, relations)
+    assert rows() == [(1, "mine", True), (2, "newer", True)]
+    sql(fresh_db, "update public.t set id = 9 where id = 1")   # a key change removes the old key
+    tick(cfg, relations)
+    assert rows() == [(2, "newer", True), (9, "mine", True)]
+    lose_the_slot(cfg)
+    tick(cfg, relations)
+    assert rows() == [(2, "newer", True), (9, "mine", True)]
+    assert shape(duckdb_path, "t") == first
+
+
+def test_a_clashing_source_column_added_to_a_live_table_does_not_delete_rows(
+        fresh_db, names, duckdb_path, tmp_path):
+    """The table already has the CDC's own `lsn` and `deleted_ts` when the application adds
+    columns of those names: from then on they are the application's, and order or delete nothing."""
+    sql(fresh_db, "create table public.t (id int primary key, v text)",
+        "alter table public.t replica identity full",
+        "insert into public.t values (1, 'a'), (2, 'b')")
+    relations = [rel("public", "t", "id")]
+    cfg, _ = make(fresh_db, names, duckdb_path, tmp_path)
+    tick(cfg, relations)
+    sql(fresh_db, "update public.t set v = 'a2' where id = 1")
+    tick(cfg, relations)
+
+    sql(fresh_db, "alter table public.t add column deleted_ts timestamptz, add column lsn bigint")
+    tick(cfg, relations)
+    sql(fresh_db, "update public.t set v = 'old', lsn = 900, deleted_ts = now() where id = 1",
+        "update public.t set v = 'new', lsn = 1 where id = 1",
+        "delete from public.t where id = 2")
+    tick(cfg, relations)
+    con = duckdb.connect(duckdb_path)
+    assert con.execute("select id, v, lsn, deleted_ts is not null from public.t").fetchall() == [
+        (1, "new", 1, True)]
+    con.close()
+
+
 def test_an_ambiguous_destination_commit_replays_without_duplicating(
         fresh_db, names, duckdb_path, tmp_path, monkeypatch):
     """The load committed but the checkpoint write did not. The next run MUST replay that
