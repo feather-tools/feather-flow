@@ -26,7 +26,12 @@ from psycopg import sql
 from psycopg2.extras import LogicalReplicationConnection
 
 from pg_replication.decoders import ColumnType
-from pg_replication.helpers import published_shape
+from pg_replication.helpers import (
+    cdc_column_hints,
+    landed_column_name,
+    landed_columns,
+    published_shape,
+)
 from pg_replication.schema_types import _PG_TYPES, _to_dlt_column_schema
 
 Relation = tuple[str, str]
@@ -236,9 +241,15 @@ def _rows(conn: psycopg.Connection, schema: str, table: str, cursor_name: str, i
                 sql.SQL("select {} from {}.{}").format(
                     select_list, sql.Identifier(schema), sql.Identifier(table))
             )
-            cols = [d.name for d in cur.description]
+            cols = [landed_column_name(d.name) for d in cur.description]
+            empty = True
             for row in cur:
+                empty = False
                 yield dict(zip(cols, row))
+            if empty:
+                # dlt creates a table only for a resource that yields something: without this an
+                # empty source table does not exist at the destination, and a re-baseline drops it.
+                yield dlt.mark.materialize_table_schema()
     return gen
 
 
@@ -249,11 +260,15 @@ def _resource(conn, schema, table, keys, key_policy, cursor_name, itersize, excl
     hints = column_hints(catalog or conn, schema, table, keys, exclude)
     select_list = _select_list(catalog or conn, schema, table, exclude)
     merge = bool(keys) and key_policy != "append_only"
+    # Declare the CDC's own columns too, empty, exactly as the stream declares them: otherwise a
+    # table baselined again (a lost slot, a resnapshot) loses them until its next streamed change,
+    # and every reader of the table changes shape under it (rama_dw #5261).
+    hints = {**landed_columns(hints), **cdc_column_hints(append_only=not merge)}
     return dlt.resource(
         _rows(conn, schema, table, cursor_name, itersize, select_list),
         name=table,
         write_disposition="merge" if merge else "append",
-        primary_key=list(keys) if merge else None,
+        primary_key=[landed_column_name(k) for k in keys] if merge else None,
         columns=hints,
     )
 

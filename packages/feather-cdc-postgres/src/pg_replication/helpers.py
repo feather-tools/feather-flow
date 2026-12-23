@@ -12,6 +12,7 @@ from typing import (
     NamedTuple,
 )
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 import psycopg2
 from psycopg2.extensions import cursor, connection as ConnectionExt
@@ -635,6 +636,42 @@ def _get_pk(
     return result
 
 
+@lru_cache(maxsize=65536)   # asked for every value of every decoded row
+def landed_column_name(source_column: str) -> str:
+    """Local addition: the name a source column is sent to dlt under: its own, unless it would
+    land as one of the CDC's columns. Then `source_lsn` / `source_deleted_ts`, so it stays plain
+    data: sharing the name made a filled application `deleted_ts` delete its row. The CDC's names
+    never vary, so an application adding or dropping such a column cannot change them under a
+    live table. Compared as dlt spells names (`deletedTs` lands as `deleted_ts`)."""
+    spelled = NamingConvention().normalize_identifier(source_column)
+    return f"source_{spelled}" if spelled in ("lsn", "deleted_ts") else source_column
+
+
+def landed_columns(columns: TTableSchemaColumns) -> TTableSchemaColumns:
+    """Local addition: column hints keyed by source name, re-keyed by landed name."""
+    return {landed_column_name(c): {**hint, "name": landed_column_name(c)}
+            for c, hint in columns.items()}
+
+
+def cdc_column_hints(
+    *, append_only: bool, dedup: bool = True, deletes: bool = True
+) -> TTableSchemaColumns:
+    """Local addition: the CDC's own columns as declared to dlt. The baseline and the stream both
+    use this, so a table has one shape whichever of them wrote it last (rama_dw #5261)."""
+    hints: TTableSchemaColumns = {"lsn": {"data_type": "bigint", "nullable": True}}
+    if dedup:
+        hints["lsn"]["dedup_sort"] = "desc"
+    if deletes:
+        hints["deleted_ts"] = {
+            "data_type": "timestamp",
+            "nullable": True,
+            # An append_only relation records arrivals; a DELETE record must not remove
+            # the row version it refers to (#3079 D-8).
+            "hard_delete": not append_only,
+        }
+    return hints
+
+
 class ReviewedLayout(NamedTuple):
     """Local patch (#4346, Codex round 17): a relation's published columns exactly as a
     pgoutput Relation message describes them, plus what the message cannot carry.
@@ -1061,17 +1098,10 @@ class MessageConsumer:
         append_only = (
             self.policies_by_relation.get((decoded_msg.namespace, table_name)) == "append_only"
         )
-        columns["lsn"] = {"data_type": "bigint", "nullable": True}
-        if self.pub_ops["update"] or self.pub_ops["delete"]:
-            columns["lsn"]["dedup_sort"] = "desc"
-        if self.pub_ops["delete"]:
-            columns["deleted_ts"] = {
-                # An append_only relation records arrivals; a DELETE record must not remove
-                # the row version it refers to (#3079 D-8).
-                "hard_delete": not append_only,
-                "data_type": "timestamp",
-                "nullable": True,
-            }
+        columns = {**landed_columns(columns), **cdc_column_hints(
+            append_only=append_only,
+            dedup=bool(self.pub_ops["update"] or self.pub_ops["delete"]),
+            deletes=bool(self.pub_ops["delete"]))}
 
         # determine write disposition
         write_disposition: TWriteDisposition = "append"
@@ -1339,7 +1369,7 @@ class MessageConsumer:
     ) -> TDataItem:
         """Generates data item from replication message data and corresponding metadata."""
         data_item = {
-            schema["name"]: _to_dlt_val(
+            landed_column_name(schema["name"]): _to_dlt_val(
                 val=data.col_data,
                 data_type=schema["data_type"],
                 byte1=data.col_data_category,
@@ -1397,6 +1427,7 @@ class MessageConsumer:
         old_item = self.gen_data_item(
             data=decoded_msg.old_tuple.column_data, column_schema=columns,
             lsn=msg_start_lsn, commit_ts=self.last_commit_ts, for_delete=True)
+        pk = [landed_column_name(k) for k in pk]   # items are keyed by landed name
         if all(old_item.get(k) == new_item.get(k) for k in pk):
             return None
         # The tombstone carries the key and the delete metadata only — never a column the

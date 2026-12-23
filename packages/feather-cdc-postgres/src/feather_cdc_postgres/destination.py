@@ -603,11 +603,12 @@ class Destination:
         catalogue only — never a value of the column. Table and column are probed under BOTH
         the source spelling and dlt's normalised one (`password$hash` lands `password_hash`)."""
         from dlt.common.normalizers.naming.snake_case import NamingConvention
+        from pg_replication.helpers import landed_column_name
         norm = NamingConvention().normalize_identifier
         probes = sorted({(sch, t, c) for (schema, table), cols in wanted.items()
                          for sch in (schema, f"{schema}_staging")
                          for t in {table, norm(table)} for col in cols
-                         for c in {col, norm(col)}})
+                         for c in {landed_column_name(col), norm(landed_column_name(col))}})
         if not probes:
             return []
         with self.connect() as con:
@@ -651,8 +652,8 @@ class Destination:
 
     def delete_all_rows(self, schema: str, table: str) -> bool:
         """A source TRUNCATE applied to a keyed mirror. False when the destination table does
-        not exist yet (an empty-at-snapshot source table has no destination table until its
-        first row, so there is nothing to empty)."""
+        not exist (a table never baselined, or an empty one an earlier version did not
+        create), so there is nothing to empty."""
         with self.connect() as con:
             if not self._schema_exists(con, schema):
                 return False

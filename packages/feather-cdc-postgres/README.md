@@ -121,7 +121,15 @@ the new tuple, so the old row is never matched and both versions would stay.
 (unique per WAL record), so a batch replayed after a crash lands exactly once. An UPDATE lands as
 an additional row version and a DELETE record removes nothing — updates and deletes are recorded
 as arrivals, not applied. A re-baseline (resnapshot, a resumed interrupted snapshot, a slot-loss
-re-init) therefore REPLACES the destination copy: a snapshot row has no `lsn` to dedup on.
+re-init) therefore REPLACES the destination copy: a snapshot row's `lsn` is empty, so there is nothing to dedup on.
+
+**The CDC's own columns.** Every destination table carries `lsn` (the change's position in the
+source's log) and `deleted_ts` (the delete marker), declared by the baseline and the stream alike,
+so a table has the same columns before its first change, after it, and after a re-baseline. A
+source table with no rows is created empty. They are the pipeline's bookkeeping: on a keyed table a
+deleted row is removed, so a reader has nothing to filter and should not name them. A source column
+that would land under one of these names lands as `source_lsn` / `source_deleted_ts` instead, as
+plain data.
 
 **Every baseline has a boundary.** The initial snapshot reads the slot's exported snapshot, so
 nothing below its consistent point is ever streamed. Every later baseline — a table added
