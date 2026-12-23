@@ -300,66 +300,96 @@ def test_an_empty_source_table_still_exists_at_the_destination(
 def test_a_source_column_named_like_a_cdc_column_stays_data(
         fresh_db, names, duckdb_path, tmp_path, source_name):
     """An application's own soft-delete column is its data: a filled value never removes the row,
-    at the baseline or on the stream, and its own `lsn` is not overwritten. The CDC's columns
-    take the names `cdc_deleted_ts` and `cdc_lsn` there, and a real DELETE still works."""
+    at the baseline or on the stream, and its own `lsn` is not overwritten, even inside the key.
+    They land as `source_deleted_ts` and `source_lsn`, and a real DELETE still works."""
     sql(fresh_db,
-        f"create table public.t (id int primary key, lsn text, {source_name} timestamptz)",
+        f"create table public.t (id int, lsn text, {source_name} timestamptz, primary key (id, lsn))",
         "alter table public.t replica identity full",
-        "insert into public.t values (1, 'mine', null), (2, 'mine', '2026-12-01'), (3, 'mine', null)")
-    relations = [rel("public", "t", "id")]
+        "insert into public.t values (1, 'x', null), (2, 'x', '2026-12-01'), (3, 'x', null)")
+    relations = [rel("public", "t", "id", "lsn")]
     cfg, _ = make(fresh_db, names, duckdb_path, tmp_path)
     tick(cfg, relations)
 
     def rows():
         con = duckdb.connect(duckdb_path)
         try:
-            return con.execute("select id, lsn, deleted_ts is not null from public.t "
-                               "order by id").fetchall()
+            return con.execute("select id, source_lsn, source_deleted_ts is not null, "
+                               "deleted_ts is null from public.t order by id").fetchall()
         finally:
             con.close()
 
-    assert rows() == [(1, "mine", False), (2, "mine", True), (3, "mine", False)]
+    assert rows() == [(1, "x", False, True), (2, "x", True, True), (3, "x", False, True)]
     first = shape(duckdb_path, "t")
-    assert {"cdc_lsn", "cdc_deleted_ts"} <= set(first)
+    assert (first["lsn"], first["source_lsn"]) == ("BIGINT", "VARCHAR")
 
     sql(fresh_db, f"update public.t set {source_name} = '2026-12-02' where id = 1",
-        "update public.t set lsn = 'older' where id = 2",
-        "update public.t set lsn = 'newer' where id = 2",
-        "delete from public.t where id = 3")
+        "delete from public.t where id = 3",
+        "update public.t set lsn = 'y' where id = 2")   # a key change removes the old key
     tick(cfg, relations)
-    assert rows() == [(1, "mine", True), (2, "newer", True)]
-    sql(fresh_db, "update public.t set id = 9 where id = 1")   # a key change removes the old key
-    tick(cfg, relations)
-    assert rows() == [(2, "newer", True), (9, "mine", True)]
+    after = [(1, "x", True, True), (2, "y", True, True)]
+    assert rows() == after
     lose_the_slot(cfg)
     tick(cfg, relations)
-    assert rows() == [(2, "newer", True), (9, "mine", True)]
+    assert rows() == after
     assert shape(duckdb_path, "t") == first
 
 
-def test_a_clashing_source_column_added_to_a_live_table_does_not_delete_rows(
+def test_a_clashing_source_column_can_come_and_go_on_a_live_table(
         fresh_db, names, duckdb_path, tmp_path):
-    """The table already has the CDC's own `lsn` and `deleted_ts` when the application adds
-    columns of those names: from then on they are the application's, and order or delete nothing."""
+    """An application adds columns named like the CDC's, of other types, to a table already
+    streaming, then renames them away. The CDC's own columns never change, so nothing is deleted,
+    mis-ordered or refused, and another table in the same schema keeps loading."""
     sql(fresh_db, "create table public.t (id int primary key, v text)",
         "alter table public.t replica identity full",
-        "insert into public.t values (1, 'a'), (2, 'b')")
-    relations = [rel("public", "t", "id")]
+        "create table public.other (id int primary key)",
+        "insert into public.t values (1, 'a'), (2, 'b'), (3, 'c')")
+    relations = [rel("public", "t", "id"), rel("public", "other", "id")]
     cfg, _ = make(fresh_db, names, duckdb_path, tmp_path)
     tick(cfg, relations)
     sql(fresh_db, "update public.t set v = 'a2' where id = 1")
     tick(cfg, relations)
 
-    sql(fresh_db, "alter table public.t add column deleted_ts timestamptz, add column lsn bigint")
-    tick(cfg, relations)
-    sql(fresh_db, "update public.t set v = 'old', lsn = 900, deleted_ts = now() where id = 1",
-        "update public.t set v = 'new', lsn = 1 where id = 1",
+    sql(fresh_db, "alter table public.t add column deleted_ts boolean, add column lsn text",
+        "update public.t set v = 'old', lsn = 'z', deleted_ts = true where id = 1",
+        "update public.t set v = 'new', lsn = 'a' where id = 1",
         "delete from public.t where id = 2")
     tick(cfg, relations)
-    con = duckdb.connect(duckdb_path)
-    assert con.execute("select id, v, lsn, deleted_ts is not null from public.t").fetchall() == [
-        (1, "new", 1, True)]
-    con.close()
+
+    def rows(columns):
+        con = duckdb.connect(duckdb_path)
+        try:
+            return con.execute(f"select {columns} from public.t order by id").fetchall()
+        finally:
+            con.close()
+
+    assert rows("id, v, source_lsn, source_deleted_ts") == [
+        (1, "new", "a", True), (3, "c", None, None)]
+
+    sql(fresh_db, "alter table public.t rename column deleted_ts to removed",
+        "alter table public.t drop column lsn",
+        "update public.t set v = 'later' where id = 1", "insert into public.other values (1)")
+    tick(cfg, relations)
+    assert rows("id, v, removed") == [(1, "later", True), (3, "c", None)]
+    assert len(table(duckdb_path, "public.other")) == 1
+
+
+def test_denying_a_source_column_named_like_a_cdc_column_is_not_a_false_leak(
+        fresh_db, names, duckdb_path, tmp_path):
+    """The CDC's own `deleted_ts` is always there, so the tripwire looks for the denied source
+    column under the name it would land as."""
+    sql(fresh_db, "create table public.t (id int primary key, deleted_ts timestamptz)",
+        "alter table public.t replica identity full",
+        "insert into public.t values (1, now())")
+    relations = [rel("public", "t", "id")]
+    cfg, _ = make(fresh_db, names, duckdb_path, tmp_path,
+                  deny_columns={("public", "t"): ("deleted_ts",)})
+    _, result = tick(cfg, relations)
+    assert result["denied_columns_at_destination"] == 0
+    sql(fresh_db, "insert into public.t values (2, now())")
+    _, result = tick(cfg, relations)
+    assert result["denied_columns_at_destination"] == 0
+    assert "source_deleted_ts" not in shape(duckdb_path, "t")
+    assert [r[0] for r in table(duckdb_path, "public.t")] == [1, 2]
 
 
 def test_an_ambiguous_destination_commit_replays_without_duplicating(

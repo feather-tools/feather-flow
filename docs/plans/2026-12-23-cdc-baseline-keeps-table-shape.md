@@ -24,14 +24,16 @@ declares `lsn` and `deleted_ts` on a keyed baseline. Three gaps remained beside 
 1. One function, `pg_replication.helpers.cdc_column_hints`, declares the CDC's columns for both the
    baseline and the stream. `append_only` gets `deleted_ts` without the delete behaviour.
 2. An empty baseline yields dlt's `materialize_table_schema()` marker.
-3. When a source column lands as `lsn` or `deleted_ts`, the source keeps the name and the CDC's
-   column becomes `cdc_lsn` / `cdc_deleted_ts` on that table. Refusing the table was the
-   alternative; it would stop loading a table that has nothing wrong with it. Rows an earlier
-   version already removed come back only with a resnapshot.
+3. A source column that would land as `lsn` or `deleted_ts` lands as `source_lsn` /
+   `source_deleted_ts`. The first version renamed the CDC's column instead; the Fable review showed
+   that an application adding, dropping or renaming such a column then changed the CDC's names under
+   a live table, and dlt refused every later load of the dataset. With fixed CDC names there is no
+   such transition. Rows an earlier version already removed come back only with a resnapshot.
 4. Readers should not name these columns at all (Siraj, 23-Dec-2026); the warehouse half is
    rama_dw PR #5262.
 
 ## Tests
 
 `tests/test_e2e_pg.py`: shape through a lost slot, empty source tables, clashing names (also in a
-spelling dlt normalises), and a clashing column added to a live table. Each failed first.
+spelling dlt normalises, and as part of the key), and a clashing column of another type added to a
+live table, then renamed. Each failed first.

@@ -127,9 +127,9 @@ re-init) therefore REPLACES the destination copy: a snapshot row's `lsn` is empt
 source's log) and `deleted_ts` (the delete marker), declared by the baseline and the stream alike,
 so a table has the same columns before its first change, after it, and after a re-baseline. A
 source table with no rows is created empty. They are the pipeline's bookkeeping: on a keyed table a
-deleted row is removed, so a reader has nothing to filter and should not name them. When the source
-has a column that lands under one of these names, the source keeps it as plain data and the CDC's
-column is `cdc_lsn` / `cdc_deleted_ts` on that table.
+deleted row is removed, so a reader has nothing to filter and should not name them. A source column
+that would land under one of these names lands as `source_lsn` / `source_deleted_ts` instead, as
+plain data.
 
 **Every baseline has a boundary.** The initial snapshot reads the slot's exported snapshot, so
 nothing below its consistent point is ever streamed. Every later baseline — a table added

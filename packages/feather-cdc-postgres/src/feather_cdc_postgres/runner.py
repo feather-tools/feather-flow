@@ -30,6 +30,8 @@ from typing import Sequence
 
 from control_plane import ControlPlane, status as cp_status
 
+from pg_replication.helpers import landed_column_name
+
 from . import drift, publication, snapshot, stream, telemetry
 from .destination import Destination, DestinationSpec
 from .lifecycle import (
@@ -278,7 +280,7 @@ def _pending_safe(cfg: RuntimeConfig, pipe, target: str) -> bool:
         schema_tables = {}
     unsafe = sorted(f"{st}.{sc}" for t, cols in tables.items() for st in _forms(t)
                     if st in schema_tables
-                    for c in cols for sc in _forms(c)
+                    for c in cols for sc in _forms(landed_column_name(c))
                     if sc in schema_tables[st].get("columns", {}))
     if unsafe:
         _log(f"discarding a pending dlt package in {target}: its schema names denied "
@@ -308,7 +310,7 @@ def _dlt_schema_hits(pipelines, wanted: dict, selected_targets: set) -> list:
         except Exception:  # noqa: BLE001 — no schema in this process: the catalogue decides
             continue
         hits += [(target, t, c) for t, cols_there in present.items()
-                 for col in cols for c in _forms(col) if c in cols_there]
+                 for col in cols for c in _forms(landed_column_name(col)) if c in cols_there]
     return hits
 
 

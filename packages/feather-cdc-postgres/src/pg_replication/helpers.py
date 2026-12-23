@@ -1,7 +1,6 @@
 from typing import (
     Optional,
     Dict,
-    Iterable,
     Mapping,
     Iterator,
     Union,
@@ -637,42 +636,33 @@ def _get_pk(
     return result
 
 
-def cdc_column_names(source_columns: Iterable[str]) -> Tuple[str, str]:
-    """Local addition: the names of the CDC's own (log position, delete marker) columns on a table.
+@lru_cache(maxsize=65536)   # asked for every value of every decoded row
+def landed_column_name(source_column: str) -> str:
+    """Local addition: the name a source column is sent to dlt under: its own, unless it would
+    land as one of the CDC's columns. Then `source_lsn` / `source_deleted_ts`, so it stays plain
+    data: sharing the name made a filled application `deleted_ts` delete its row. The CDC's names
+    never vary, so an application adding or dropping such a column cannot change them under a
+    live table. Compared as dlt spells names (`deletedTs` lands as `deleted_ts`)."""
+    spelled = NamingConvention().normalize_identifier(source_column)
+    return f"source_{spelled}" if spelled in ("lsn", "deleted_ts") else source_column
 
-    `lsn` and `deleted_ts`, unless the source has a column that lands under that name: then
-    `cdc_lsn` / `cdc_deleted_ts`, so the source's column stays plain data. Sharing the name made
-    a filled application `deleted_ts` delete its row. Compared as dlt spells them (`deletedTs`
-    lands as `deleted_ts`). Pass every source column, denied ones included, so that the
-    baseline and the stream always agree."""
-    return _cdc_column_names(tuple(source_columns))
 
-
-@lru_cache(maxsize=4096)   # asked once per decoded row
-def _cdc_column_names(source_columns: Tuple[str, ...]) -> Tuple[str, str]:
-    normalize = NamingConvention().normalize_identifier
-    taken = {normalize(c) for c in source_columns}
-
-    def free(name: str) -> str:
-        while name in taken:
-            name = f"cdc_{name}"
-        return name
-
-    return free("lsn"), free("deleted_ts")
+def landed_columns(columns: TTableSchemaColumns) -> TTableSchemaColumns:
+    """Local addition: column hints keyed by source name, re-keyed by landed name."""
+    return {landed_column_name(c): {**hint, "name": landed_column_name(c)}
+            for c, hint in columns.items()}
 
 
 def cdc_column_hints(
-    source_columns: Iterable[str], *, append_only: bool, dedup: bool = True, deletes: bool = True
+    *, append_only: bool, dedup: bool = True, deletes: bool = True
 ) -> TTableSchemaColumns:
     """Local addition: the CDC's own columns as declared to dlt. The baseline and the stream both
     use this, so a table has one shape whichever of them wrote it last (rama_dw #5261)."""
-    lsn, deleted_ts = cdc_column_names(source_columns)
-    hints: TTableSchemaColumns = {lsn: {"name": lsn, "data_type": "bigint", "nullable": True}}
+    hints: TTableSchemaColumns = {"lsn": {"data_type": "bigint", "nullable": True}}
     if dedup:
-        hints[lsn]["dedup_sort"] = "desc"
+        hints["lsn"]["dedup_sort"] = "desc"
     if deletes:
-        hints[deleted_ts] = {
-            "name": deleted_ts,
+        hints["deleted_ts"] = {
             "data_type": "timestamp",
             "nullable": True,
             # An append_only relation records arrivals; a DELETE record must not remove
@@ -1108,18 +1098,10 @@ class MessageConsumer:
         append_only = (
             self.policies_by_relation.get((decoded_msg.namespace, table_name)) == "append_only"
         )
-        # Named against every column of the description, denied ones included (cdc_column_names).
-        source_columns = [c.name for c in decoded_msg.columns]
-        lsn_column, _deleted_column = cdc_column_names(source_columns)
-        for name in columns:
-            # A source column under one of the CDC's usual names is data. dlt may remember the
-            # CDC's hints on it, from before the application added the column: clear them.
-            if cdc_column_names([name]) != ("lsn", "deleted_ts"):
-                columns[name] = {**columns[name], "hard_delete": False, "dedup_sort": None}
-        columns.update(cdc_column_hints(
-            source_columns, append_only=append_only,
+        columns = {**landed_columns(columns), **cdc_column_hints(
+            append_only=append_only,
             dedup=bool(self.pub_ops["update"] or self.pub_ops["delete"]),
-            deletes=bool(self.pub_ops["delete"])))
+            deletes=bool(self.pub_ops["delete"]))}
 
         # determine write disposition
         write_disposition: TWriteDisposition = "append"
@@ -1130,7 +1112,7 @@ class MessageConsumer:
             # DEGRADES TO APPEND and a batch replayed after a crash lands twice. `lsn` is
             # unique per WAL record, so merging on it makes the replay exact; an UPDATE
             # still lands as a new row version, which is what append_only promises.
-            columns[lsn_column]["primary_key"] = True
+            columns["lsn"]["primary_key"] = True
             write_disposition = "merge"
 
         # include meta item to emit hints while yielding data
@@ -1387,7 +1369,7 @@ class MessageConsumer:
     ) -> TDataItem:
         """Generates data item from replication message data and corresponding metadata."""
         data_item = {
-            schema["name"]: _to_dlt_val(
+            landed_column_name(schema["name"]): _to_dlt_val(
                 val=data.col_data,
                 data_type=schema["data_type"],
                 byte1=data.col_data_category,
@@ -1399,10 +1381,9 @@ class MessageConsumer:
             # with its value — dropping a column before the zip would shift every later value.
             and schema["name"] not in exclude_columns
         }
-        lsn_column, deleted_column = cdc_column_names(column_schema)
-        data_item[lsn_column] = lsn
+        data_item["lsn"] = lsn
         if for_delete:
-            data_item[deleted_column] = commit_ts
+            data_item["deleted_ts"] = commit_ts
         return data_item
 
     def _old_key_delete(self, decoded_msg: Update, new_item: TDataItem,
@@ -1446,9 +1427,10 @@ class MessageConsumer:
         old_item = self.gen_data_item(
             data=decoded_msg.old_tuple.column_data, column_schema=columns,
             lsn=msg_start_lsn, commit_ts=self.last_commit_ts, for_delete=True)
+        pk = [landed_column_name(k) for k in pk]   # items are keyed by landed name
         if all(old_item.get(k) == new_item.get(k) for k in pk):
             return None
         # The tombstone carries the key and the delete metadata only — never a column the
         # projection (`include_columns`) leaves out, and nothing the delete does not need.
         return {**{k: old_item.get(k) for k in pk},
-                **{name: old_item[name] for name in cdc_column_names(columns)}}
+                "lsn": old_item["lsn"], "deleted_ts": old_item["deleted_ts"]}
