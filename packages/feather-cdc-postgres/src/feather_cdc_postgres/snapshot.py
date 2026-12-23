@@ -249,6 +249,14 @@ def _resource(conn, schema, table, keys, key_policy, cursor_name, itersize, excl
     hints = column_hints(catalog or conn, schema, table, keys, exclude)
     select_list = _select_list(catalog or conn, schema, table, exclude)
     merge = bool(keys) and key_policy != "append_only"
+    if merge:
+        # Declare the CDC's own columns on the baseline too, empty, with the hints the stream
+        # gives them (pg_replication.helpers): otherwise a table baselined again (a lost slot,
+        # a resnapshot) loses `lsn` and `deleted_ts` until its next streamed change, and every
+        # reader of the table changes shape under it (rama_dw #5261).
+        hints = {**hints,
+                 "lsn": {"data_type": "bigint", "nullable": True, "dedup_sort": "desc"},
+                 "deleted_ts": {"data_type": "timestamp", "nullable": True, "hard_delete": True}}
     return dlt.resource(
         _rows(conn, schema, table, cursor_name, itersize, select_list),
         name=table,

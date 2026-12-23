@@ -203,6 +203,34 @@ def test_a_lost_slot_re_inits_and_re_snapshots(fresh_db, names, duckdb_path, tmp
     assert telemetry.slot_probe(fresh_db, cfg.slot)["wal_status"] == "reserved"
 
 
+def test_a_keyed_baseline_writes_the_cdc_columns_before_any_change_streams(
+        fresh_db, names, duckdb_path, tmp_path):
+    """A keyed table's shape must not depend on whether a change has streamed since its last
+    baseline: on 22-Dec-2026 a lost slot re-baselined every Featherbase table on every run, and
+    each baseline dropped `lsn` and `deleted_ts`, so warehouse models reading them failed to bind
+    (rama_dw #5261). The baseline declares both, empty; a deleted row is still removed."""
+    sql(fresh_db, "create table public.t (id int primary key, v text)",
+        "insert into public.t values (1, 'a'), (2, 'b')")
+    relations = [rel("public", "t", "id")]
+    cfg, _ = make(fresh_db, names, duckdb_path, tmp_path)
+    tick(cfg, relations)
+
+    con = duckdb.connect(duckdb_path)
+    cols = {r[0] for r in con.execute(
+        "select column_name from information_schema.columns "
+        "where table_schema = 'public' and table_name = 't'").fetchall()}
+    assert {"lsn", "deleted_ts"} <= cols, cols
+    assert con.execute("select count(*) from public.t where lsn is null and deleted_ts is null"
+                       ).fetchone() == (2,)
+    con.close()
+
+    sql(fresh_db, "delete from public.t where id = 2")
+    tick(cfg, relations)
+    con = duckdb.connect(duckdb_path)
+    assert con.execute("select id from public.t").fetchall() == [(1,)]
+    con.close()
+
+
 def test_an_ambiguous_destination_commit_replays_without_duplicating(
         fresh_db, names, duckdb_path, tmp_path, monkeypatch):
     """The load committed but the checkpoint write did not. The next run MUST replay that
